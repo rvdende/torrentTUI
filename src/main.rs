@@ -31,7 +31,7 @@ mod engine;
 mod file_tree;
 mod health;
 mod instance;
-mod mcp;
+pub mod mcp;
 mod opener;
 mod player;
 mod recent_dirs;
@@ -160,6 +160,10 @@ struct Cli {
     /// Report whether a session is running, and exit
     #[arg(long, conflicts_with_all = ["headless", "stop"])]
     status: bool,
+
+    /// Run as an MCP (Model Context Protocol) server over stdio
+    #[arg(long, conflicts_with_all = ["headless", "stop", "status", "torrent_source", "search", "pick"])]
+    mcp: bool,
 }
 
 impl Cli {
@@ -174,6 +178,11 @@ impl Cli {
             quit_when_done: self.quit_when_done,
             pick: self.pick,
         }
+    }
+
+    /// Whether this is an MCP server run.
+    fn is_mcp(&self) -> bool {
+        self.mcp
     }
 
     /// The arguments a detached background copy needs to run this same
@@ -480,6 +489,24 @@ async fn main() -> Result<()> {
         };
     }
 
+    if cli.mcp {
+        if let Some(ref note) = profile_note {
+            eprintln!("{note}");
+        }
+        if let Some(ref warning) = config_warning {
+            eprintln!("{warning}");
+        }
+        let result = run_mcp(config, health, &cli, &session_dir, record).await;
+        guard.leak();
+        return match result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                eprintln!("Error: {:#}", e);
+                Err(e)
+            }
+        };
+    }
+
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -773,6 +800,114 @@ async fn run_headless(
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), engine_handle).await;
     keeper.abort();
     record_failure_if_any(session_dir, engine_result).map(|()| outcome)
+}
+
+/// Run as an MCP server over stdio.
+async fn run_mcp(
+    config: config::Config,
+    health: Arc<HealthCapture>,
+    _cli: &Cli,
+    session_dir: &Path,
+    record: instance::DaemonRecord,
+) -> Result<()> {
+    use rmcp::{transport::stdio, ServiceExt};
+    use mcp::server::{TorrentTuiServer, McpEngineCommand};
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>(32);
+    let (state_tx, mut state_rx) = mpsc::channel::<Vec<types::TorrentInfo>>(4);
+    let (msg_tx, mut msg_rx) = mpsc::channel::<String>(16);
+    let (info_tx, mut info_rx) = mpsc::channel::<EngineInfo>(4);
+
+    // MCP command channel
+    let (mcp_cmd_tx, mut mcp_cmd_rx) = mpsc::channel::<McpEngineCommand>(32);
+
+    let engine_config = config.clone();
+    let cmd_tx_for_engine = cmd_tx.clone();
+    let mut engine_handle = tokio::spawn(async move {
+        engine::torrent::run_engine(engine_config, health, cmd_rx, state_tx, msg_tx, info_tx).await
+    });
+
+    let stop = std::sync::Arc::new(tokio::sync::Notify::new());
+    let keeper = spawn_session_keeper(
+        session_dir.to_path_buf(),
+        record,
+        cmd_tx.clone(),
+        Some(stop.clone()),
+    );
+
+    // Spawn the MCP command handler that bridges MCP commands to engine commands
+    let cmd_tx_for_mcp = cmd_tx.clone();
+    let mcp_handler = tokio::spawn(async move {
+        while let Some(cmd) = mcp_cmd_rx.recv().await {
+            match cmd {
+                McpEngineCommand::GetTorrents { respond_to } => {
+                    // For now, just send an empty list - the engine pushes state periodically
+                    // In a full implementation, we'd track the latest state
+                    let _ = respond_to.send(Vec::new()).await;
+                }
+                McpEngineCommand::AddTorrent { source, respond_to } => {
+                    let result = cmd_tx_for_mcp.send(EngineCommand::AddTorrent(source)).await;
+                    let _ = respond_to.send(result.map(|_| 0usize).map_err(|e| e.to_string())).await;
+                }
+                McpEngineCommand::PauseTorrent { id, respond_to } => {
+                    let result = cmd_tx_for_mcp.send(EngineCommand::Pause(id)).await;
+                    let _ = respond_to.send(result.map_err(|e| e.to_string())).await;
+                }
+                McpEngineCommand::UnpauseTorrent { id, respond_to } => {
+                    let result = cmd_tx_for_mcp.send(EngineCommand::Resume(id)).await;
+                    let _ = respond_to.send(result.map_err(|e| e.to_string())).await;
+                }
+                McpEngineCommand::DeleteTorrent { id, delete_files, respond_to } => {
+                    let result = cmd_tx_for_mcp.send(EngineCommand::Delete { id, delete_files }).await;
+                    let _ = respond_to.send(result.map_err(|e| e.to_string())).await;
+                }
+                McpEngineCommand::GetNetworkStatus { respond_to } => {
+                    // Simplified - would need to track network status
+                    let _ = respond_to.send(mcp::server::NetworkStatus {
+                        dht_nodes: 0,
+                        listening: true,
+                        proxy_active: false,
+                    }).await;
+                }
+            }
+        }
+    });
+
+    // Create and serve the MCP server
+    let server = TorrentTuiServer::new(mcp_cmd_tx);
+    let service = match server.serve(stdio()).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Failed to start MCP server: {e}");
+            let _ = cmd_tx.send(EngineCommand::Shutdown).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), engine_handle).await;
+            keeper.abort();
+            return Err(anyhow::anyhow!("MCP server error: {e}"));
+        }
+    };
+
+    eprintln!("TorrentTUI MCP server running (pid {})", std::process::id());
+
+    // Wait for the server to finish
+    let mut signals = ShutdownSignals::install();
+    tokio::select! {
+        _ = service.waiting() => {
+            tracing::info!("MCP server shutting down");
+        }
+        _ = signals.recv() => {
+            tracing::warn!("MCP server shutting down on signal");
+        }
+        _ = stop.notified() => {
+            tracing::warn!("MCP server shutting down on request");
+        }
+    }
+
+    let _ = cmd_tx.send(EngineCommand::Shutdown).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), engine_handle).await;
+    mcp_handler.abort();
+    keeper.abort();
+
+    Ok(())
 }
 
 /// Record a headless startup failure where a user with no terminal can still

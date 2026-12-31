@@ -4,6 +4,6 @@
 //! can call: list torrents, add torrents, pause/resume, delete, and
 //! get detailed status.
 
-mod server;
+pub mod server;
 
 pub use server::TorrentTuiServer;
