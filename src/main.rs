@@ -498,7 +498,7 @@ async fn main() -> Result<()> {
     // and no other flags that would conflict
     let mcp_handle = if cli.is_mcp() && !cli.headless && !cli.stop && !cli.status &&
                           cli.torrent_source.is_none() && cli.search.is_none() && !cli.pick &&
-                          std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                          !cli.mcp {  // Don't run MCP in background if --mcp flag is explicit
         let mcp_config = config.clone();
         let mcp_health = health.clone();
         let mcp_session_dir = session_dir.clone();
@@ -513,6 +513,25 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    // If --mcp flag is explicit, run MCP server only (no TUI)
+    if cli.mcp && !cli.headless && !cli.stop && !cli.status {
+        if let Some(ref note) = profile_note {
+            eprintln!("{note}");
+        }
+        if let Some(ref warning) = config_warning {
+            eprintln!("{warning}");
+        }
+        let result = run_mcp(config, health, &cli, &session_dir, record).await;
+        guard.leak();
+        return match result {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                eprintln!("Error: {:#}", e);
+                Err(e)
+            }
+        };
+    }
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
