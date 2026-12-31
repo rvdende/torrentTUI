@@ -31,6 +31,7 @@ mod engine;
 mod file_tree;
 mod health;
 mod instance;
+mod mcp;
 mod opener;
 mod player;
 mod recent_dirs;

@@ -95,6 +95,8 @@ percent-encoding = "2"
 # magnet the two parsers disagree on) and to build correct `file://` blocklist
 # URLs. Already in the graph transitively via librqbit/reqwest — no new crate.
 url = "2"
+rmcp = { version = "3.17.1", features = ["server", "transport-io"] }
+schemars = "1.2.3"
 
 # Liveness check for the pid in the daemon record. Without it a session killed
 # with SIGKILL leaves a record whose heartbeat is still fresh, and the next
