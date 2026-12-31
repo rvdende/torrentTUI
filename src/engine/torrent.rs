@@ -19,6 +19,7 @@ use crate::config::Config;
 use crate::engine::compression;
 use crate::engine::health_capture::HealthCapture;
 use crate::engine::leftovers::{self, FileFacts, Leftovers};
+use crate::engine::rates::{Counters, RateBook, Rates};
 use crate::engine::watch;
 use crate::mcp;
 use crate::types::{
@@ -57,13 +58,6 @@ pub type ManagedTorrentHandle = Arc<ManagedTorrent>;
 // ---------------------------------------------------------------------------
 // Tunables
 // ---------------------------------------------------------------------------
-
-/// Converts librqbit's `Speed.mbps` to bytes/sec. Despite the field name it is
-/// mebibytes per second, not megabits: `speed_estimator.rs` computes it as
-/// `bytes_per_second / 1024 / 1024` and librqbit renders the same value as
-/// "MiB/s". Treating it as megabits understated every speed by 8.39x and
-/// inflated every ETA by the same factor (#46).
-const MIB_TO_BYTES: f64 = 1_048_576.0;
 
 /// Username half of the embedded HTTP API's per-session basic auth. The
 /// password is random per run; see `start_http_api`.
@@ -306,6 +300,8 @@ pub struct TorrentEngine {
     /// since session start. `--quit-when-done` reads it: a run whose only
     /// magnet nobody seeded has nothing left to download, but did not succeed.
     failed_adds: std::sync::atomic::AtomicU64,
+    /// The smoothed speeds and ETAs `get_all_torrents` reports.
+    rates: std::sync::Mutex<RateBook>,
 }
 
 /// What the engine knows about an add before librqbit has created the
@@ -599,6 +595,7 @@ impl TorrentEngine {
             download_dir,
             preview_tasks: std::sync::Mutex::new(HashMap::new()),
             failed_adds: std::sync::atomic::AtomicU64::new(0),
+            rates: std::sync::Mutex::default(),
         })
     }
 
@@ -1027,6 +1024,8 @@ impl TorrentEngine {
         let now = Instant::now();
         let proxied = self.proxy_active;
         self.session.with_torrents(|iter| {
+            let mut rate_book = self.rates.lock().unwrap_or_else(|p| p.into_inner());
+            let mut rates = rate_book.pass(now);
             iter.map(|(id, handle)| {
                 let stats = handle.stats();
                 let raw_name = handle
@@ -1043,17 +1042,20 @@ impl TorrentEngine {
                 // and the Detail view shows it.
                 let hash_hex = handle.info_hash().as_string();
 
-                let (download_speed, upload_speed, eta_seconds, peers_connected) =
-                    if let Some(ref live) = stats.live {
-                        let dl_bps = (live.download_speed.mbps * MIB_TO_BYTES) as u64;
-                        let ul_bps = (live.upload_speed.mbps * MIB_TO_BYTES) as u64;
-                        let remaining = stats.total_bytes.saturating_sub(stats.progress_bytes);
-                        let eta = compute_eta(remaining, dl_bps);
-                        let peers = live.snapshot.peer_stats.live;
-                        (dl_bps, ul_bps, eta, peers)
-                    } else {
-                        (0, 0, None, 0)
-                    };
+                // Not `live.download_speed`: librqbit's own estimate covers
+                // half a second and is too jumpy to read. See `rates`.
+                let (rates, peers_connected) = match stats.live {
+                    Some(ref live) => {
+                        let counters = Counters {
+                            fetched: live.snapshot.fetched_bytes,
+                            uploaded: live.snapshot.uploaded_bytes,
+                            remaining: stats.total_bytes.saturating_sub(stats.progress_bytes),
+                        };
+                        let rates = rates.observe(handle.info_hash(), counters);
+                        (rates, live.snapshot.peer_stats.live)
+                    }
+                    None => (Rates::default(), 0),
+                };
 
                 // `seen` is incremented once per distinct address when the
                 // peer is first added, so every live peer is already counted
@@ -1242,12 +1244,12 @@ impl TorrentEngine {
                     size_bytes: stats.total_bytes,
                     downloaded_bytes: stats.progress_bytes,
                     uploaded_bytes,
-                    download_speed,
-                    upload_speed,
+                    download_speed: rates.download,
+                    upload_speed: rates.upload,
                     peers_connected,
                     peers_total,
                     status,
-                    eta_seconds,
+                    eta_seconds: rates.eta_seconds,
                     files,
                     peers,
                     info_hash,
@@ -3290,27 +3292,6 @@ mod tests {
         // byte-permit per whole nanosecond at most, so any quota above 1e9
         // bytes/sec would be displayed but not enforced.
         assert!(u64::from(max) <= 1_000_000_000);
-    }
-
-    #[test]
-    fn mib_to_bytes_matches_librqbits_units() {
-        // librqbit's `Speed.mbps` is `bytes_per_second / 1024 / 1024` and is
-        // rendered as "MiB/s" — mebibytes, despite the field name. If someone
-        // "corrects" this back to a megabit conversion (125_000), every speed
-        // in the table drops by 8.39x and every ETA grows by the same (#46).
-        assert_eq!(MIB_TO_BYTES, 1_048_576.0);
-        assert_eq!((1.0_f64 * MIB_TO_BYTES) as u64, 1024 * 1024);
-        // A half-MiB/s reading is 512 KiB/s, not 62.5 KB/s.
-        assert_eq!((0.5_f64 * MIB_TO_BYTES) as u64, 512 * 1024);
-    }
-
-    #[test]
-    fn eta_uses_the_same_byte_scale_as_the_speed_column() {
-        // 10 MiB left at a reported 1.0 mbps (= 1 MiB/s) is 10 seconds. Under
-        // the old megabit constant this came out as 84.
-        let remaining = 10 * 1024 * 1024;
-        let dl_bps = (1.0_f64 * MIB_TO_BYTES) as u64;
-        assert_eq!(compute_eta(remaining, dl_bps), Some(10));
     }
 
     fn stats(state: TorrentStatsState, finished: bool, upload_mbps: f64) -> librqbit::TorrentStats {

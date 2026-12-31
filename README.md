@@ -458,7 +458,7 @@ max_upload_speed_kbps = 0     # KiB/s; 0 = unlimited (nonzero values below 16 ar
 http_api_bind = "127.0.0.1:0" # localhost-only by default (0 = auto-assigned port)
 
 [ui]
-refresh_rate_ms = 100
+refresh_rate_ms = 100         # how often the screen redraws; speeds and ETAs are averaged and change once a second
 enable_notifications = true
 theme = "system"              # colour theme; see Themes below
 
