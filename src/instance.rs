@@ -62,6 +62,10 @@
 //! does not do. Requests here become `EngineCommand::AddTorrent`, so there
 //! stays exactly one filtering path.
 //!
+//! Calls from an MCP client ([`crate::mcp`]) take the same road, for the same
+//! reasons, and are the one kind of request with an answer: a file next to the
+//! request, carrying the same token.
+//!
 //! This module knows nothing about librqbit or ratatui: it is filesystem plus
 //! serde, so every branch below is unit-testable against a `tempfile::TempDir`.
 
@@ -109,6 +113,21 @@ const ADD_INTO_SUFFIX: &str = ".json";
 /// before using a newer request, because an older owner sweeps a name it does
 /// not know — the add would vanish without a word.
 pub const CONTROL_VERSION: u32 = 1;
+
+/// Prefixes for a call from an MCP client and the owner's answer to it. Both
+/// are JSON and share the caller's token, which is what pairs them up.
+const MCP_PREFIX: &str = "mcp-";
+const REPLY_PREFIX: &str = "reply-";
+const MCP_SUFFIX: &str = ".json";
+
+/// How long an answer may wait for its caller. Callers give up well before
+/// this, so an older one belongs to a client that is gone.
+const REPLY_STALE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Set for a session that `--mcp` started for itself. Such a session ends when
+/// its stdin closes, so it cannot outlive the client that wanted it — however
+/// that client ends.
+pub const TIED_ENV: &str = "TORRENTTUI_TIED";
 
 /// Cap on a control request's size. Mirrors `MAX_MAGNET_FILE_SIZE` in
 /// [`crate::engine::watch`] so the two magnet-ingest paths agree.
@@ -265,6 +284,10 @@ pub struct DaemonRecord {
     /// See [`CONTROL_VERSION`]. `0` when written by a version before it.
     #[serde(default)]
     pub control: u32,
+    /// Whether this session answers MCP calls. `false` with `--tui`, and when
+    /// written by a version that could not.
+    #[serde(default)]
+    pub mcp: bool,
 }
 
 impl DaemonRecord {
@@ -284,6 +307,7 @@ impl DaemonRecord {
             error: None,
             profile: crate::config::profile().map(str::to_string),
             control: CONTROL_VERSION,
+            mcp: false,
         }
     }
 
@@ -699,7 +723,37 @@ pub fn spawn_headless_child(forwarded: &[String], nonce: &str) -> Result<u32> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    leave_terminal(&mut cmd);
 
+    let child = cmd
+        .spawn()
+        .context("starting the background TorrentTUI process")?;
+    let pid = child.id();
+    // Fire-and-forget, like `player::spawn_player`. Unlike that case there is no
+    // zombie to worry about: this process exits immediately afterwards, so init
+    // adopts and reaps the child.
+    drop(child);
+    Ok(pid)
+}
+
+/// Start a headless session that lives only as long as the returned handle's
+/// stdin stays open — see [`TIED_ENV`]. Its stderr is kept, because the reason
+/// a session refused to start is the caller's to report.
+pub fn spawn_tied_child(forwarded: &[String]) -> Result<std::process::Child> {
+    let exe = std::env::current_exe().context("locating the torrenttui binary")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--headless")
+        .args(forwarded)
+        .env(TIED_ENV, "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    leave_terminal(&mut cmd);
+    cmd.spawn().context("starting a TorrentTUI session")
+}
+
+/// Keep the terminal's signals away from a child that must not die of them.
+fn leave_terminal(cmd: &mut std::process::Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -717,16 +771,6 @@ pub fn spawn_headless_child(forwarded: &[String], nonce: &str) -> Result<u32> {
         // for two constants, and `CommandExt` is std.
         cmd.creation_flags(0x0000_0008 | 0x0000_0200);
     }
-
-    let child = cmd
-        .spawn()
-        .context("starting the background TorrentTUI process")?;
-    let pid = child.id();
-    // Fire-and-forget, like `player::spawn_player`. Unlike that case there is no
-    // zombie to worry about: this process exits immediately afterwards, so init
-    // adopts and reaps the child.
-    drop(child);
-    Ok(pid)
 }
 
 // ---------------------------------------------------------------------------
@@ -752,6 +796,8 @@ pub struct Flags {
     pub quit_when_done: bool,
     /// `--pick`: the source opens the file picker, which needs a window.
     pub pick: bool,
+    /// `--mcp`: connect an MCP client to the session.
+    pub mcp: bool,
 }
 
 /// What `main` should do, given the flags and who owns the session.
@@ -761,6 +807,8 @@ pub enum Startup {
     RunTui,
     /// Take the lock and run the engine with no terminal.
     RunHeadless,
+    /// Speak MCP on stdio. Never owns the session — see [`crate::mcp`].
+    RunMcp,
     /// Ask the background session to stop, wait for it, then run the UI.
     TakeOver,
     /// Give this magnet to the running session and exit.
@@ -820,6 +868,11 @@ pub fn decide(flags: &Flags, holder: &Holder) -> Startup {
             _ if flags.handoff => Startup::RunHeadless,
             other => Startup::Refuse(already_running(other)),
         };
+    }
+
+    // Next to any owner, or none: it talks to a session, it never is one.
+    if flags.mcp {
+        return Startup::RunMcp;
     }
 
     match holder {
@@ -954,6 +1007,8 @@ pub enum Request {
         magnet: String,
         folder: Option<String>,
     },
+    /// A call from an MCP client, to be answered with [`send_mcp_reply`].
+    Mcp { id: String, call: crate::mcp::Call },
 }
 
 /// The body of an [`ADD_INTO_SUFFIX`] request.
@@ -1075,15 +1130,53 @@ pub fn send_request(session_dir: &Path, request: &Request) -> Result<()> {
                 folder: folder.clone(),
             })?,
         ),
+        Request::Mcp { id, call } => (mcp_name(MCP_PREFIX, id), serde_json::to_string(call)?),
     };
+    write_control_file(&dir, &name, &body)
+}
 
-    let final_path = dir.join(&name);
+fn write_control_file(dir: &Path, name: &str, body: &str) -> Result<()> {
+    let final_path = dir.join(name);
     let tmp_path = dir.join(format!("{}.tmp", name));
     fs::write(&tmp_path, body.as_bytes())
         .with_context(|| format!("writing {}", tmp_path.display()))?;
     fs::rename(&tmp_path, &final_path)
         .with_context(|| format!("renaming into {}", final_path.display()))?;
     Ok(())
+}
+
+fn mcp_name(prefix: &str, id: &str) -> String {
+    format!("{prefix}{id}{MCP_SUFFIX}")
+}
+
+/// Take back a call the owner has not picked up. `true` means it never will
+/// be: the owner removes a request before acting on it, so whoever's removal
+/// succeeds is the only one who had it.
+pub fn withdraw_mcp_call(session_dir: &Path, id: &str) -> bool {
+    fs::remove_file(control_dir(session_dir).join(mcp_name(MCP_PREFIX, id))).is_ok()
+}
+
+/// Answer the call `id`.
+pub fn send_mcp_reply(session_dir: &Path, id: &str, reply: &crate::mcp::Reply) -> Result<()> {
+    let dir = ensure_control_dir(session_dir)?;
+    write_control_file(
+        &dir,
+        &mcp_name(REPLY_PREFIX, id),
+        &serde_json::to_string(reply)?,
+    )
+}
+
+/// The answer to the call `id`, once there is one.
+pub fn take_mcp_reply(session_dir: &Path, id: &str) -> Option<crate::mcp::Reply> {
+    let path = control_dir(session_dir).join(mcp_name(REPLY_PREFIX, id));
+    // Not `read_capped`: the owner wrote this, and a long torrent list may
+    // well be larger than any request.
+    let body = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    Some(
+        serde_json::from_str(&body)
+            .unwrap_or_else(|e| Err(format!("TorrentTUI sent an unreadable answer: {e}"))),
+    )
 }
 
 /// Collect and remove every pending request.
@@ -1154,6 +1247,35 @@ pub fn take_requests(session_dir: &Path) -> Vec<Request> {
                 });
             }
             continue;
+        }
+
+        if let Some(id) = name
+            .strip_prefix(MCP_PREFIX)
+            .and_then(|rest| rest.strip_suffix(MCP_SUFFIX))
+        {
+            let body = read_capped(&path);
+            // Only a removal that worked makes the call ours — see
+            // `withdraw_mcp_call`.
+            if fs::remove_file(&path).is_ok() {
+                if let Some(call) = body.and_then(|body| serde_json::from_str(&body).ok()) {
+                    out.push(Request::Mcp {
+                        id: id.to_string(),
+                        call,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // Our own answers, waiting for their caller. One nobody came for is
+        // swept like any other leftover.
+        if name.starts_with(REPLY_PREFIX) {
+            let waiting = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .is_ok_and(|at| at.elapsed().map_or(true, |age| age < REPLY_STALE));
+            if waiting {
+                continue;
+            }
         }
 
         // Unknown name: sweep it so the directory cannot grow without bound.
@@ -1958,5 +2080,64 @@ mod tests {
     fn nonces_differ() {
         assert_ne!(nonce(), nonce());
         assert_eq!(nonce().len(), 32);
+    }
+
+    // -- MCP ----------------------------------------------------------------
+
+    #[test]
+    fn mcp_runs_next_to_any_owner_and_never_takes_the_session() {
+        let flags = Flags {
+            mcp: true,
+            ..Flags::default()
+        };
+        for holder in [
+            Holder::Free,
+            held(Mode::Tui),
+            held(Mode::Headless),
+            Holder::Held(None),
+        ] {
+            assert_eq!(decide(&flags, &holder), Startup::RunMcp);
+        }
+    }
+
+    #[test]
+    fn an_mcp_call_is_either_taken_or_withdrawn_never_both() {
+        let tmp = TempDir::new().unwrap();
+        let sd = session_dir(tmp.path());
+        let request = |id: &str| Request::Mcp {
+            id: id.to_string(),
+            call: crate::mcp::Call::Delete {
+                id: 4,
+                delete_files: true,
+            },
+        };
+        send_request(&sd, &request("a")).unwrap();
+        assert_eq!(take_requests(&sd), vec![request("a")]);
+        assert!(!withdraw_mcp_call(&sd, "a"));
+
+        send_request(&sd, &request("b")).unwrap();
+        assert!(withdraw_mcp_call(&sd, "b"));
+        assert!(take_requests(&sd).is_empty());
+    }
+
+    #[test]
+    fn an_mcp_reply_waits_for_its_caller_and_is_read_once() {
+        let tmp = TempDir::new().unwrap();
+        let sd = session_dir(tmp.path());
+        // Longer than any request may be: a big session's torrent list.
+        let reply = Ok("x".repeat(MAX_REQUEST_BYTES as usize + 1));
+        send_mcp_reply(&sd, "a", &reply).unwrap();
+        assert!(take_requests(&sd).is_empty());
+        assert_eq!(take_mcp_reply(&sd, "b"), None);
+        assert_eq!(take_mcp_reply(&sd, "a"), Some(reply));
+        assert_eq!(take_mcp_reply(&sd, "a"), None);
+    }
+
+    #[test]
+    fn a_record_without_the_mcp_field_is_a_session_that_cannot_answer() {
+        let mut json = serde_json::to_value(record(Mode::Tui)).unwrap();
+        json.as_object_mut().unwrap().remove("mcp");
+        let old: DaemonRecord = serde_json::from_value(json).unwrap();
+        assert!(!old.mcp);
     }
 }

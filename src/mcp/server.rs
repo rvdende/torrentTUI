@@ -1,291 +1,134 @@
-//! MCP server implementation exposing TorrentTUI operations as tools.
+//! The MCP tools, served on this process's stdio.
 
-use crate::types::TorrentInfo;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
 use rmcp::{
-    handler::server::tool::ToolRouter,
-    model::{
-        CallToolResult, ContentBlock, Implementation, ProtocolVersion, ServerCapabilities, ServerInfo,
-    },
-    tool, tool_handler, tool_router, ErrorData, RmcpError, ServerHandler,
+    handler::server::wrapper::Parameters,
+    model::{Implementation, ServerCapabilities, ServerConfig},
+    tool, tool_handler, tool_router,
+    transport::stdio,
+    ServerHandler, ServiceExt,
 };
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use serde::Deserialize;
 
-/// Parameters for the add_torrent tool.
+use super::client::SessionClient;
+use super::{Call, Reply};
+
+const INSTRUCTIONS: &str = "\
+Manages the user's BitTorrent downloads in TorrentTUI. Calls act on the session the user already \
+has open, in its window or in the background. When there is none, the first call starts one that \
+ends with this connection: downloads then stop and resume with the next session, so tell the user \
+to open torrenttui if they should carry on.";
+
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct AddTorrentParams {
-    /// Magnet link or path to .torrent file
-    pub source: String,
+pub struct AddParams {
+    /// Magnet link, or path to a .torrent file
+    source: String,
 }
 
-/// Parameters for the delete_torrent tool.
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct DeleteTorrentParams {
-    /// Torrent ID (index in the list)
-    pub id: usize,
-    /// Whether to delete the downloaded files (default: false)
+pub struct TorrentParams {
+    /// Torrent id, as shown by list_torrents
+    id: usize,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DeleteParams {
+    /// Torrent id, as shown by list_torrents
+    id: usize,
+    /// Also delete the downloaded files (default: false)
     #[serde(default)]
-    pub delete_files: bool,
+    delete_files: bool,
 }
 
-/// Parameters for the pause_torrent tool.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PauseTorrentParams {
-    /// Torrent ID (index in the list)
-    pub id: usize,
-}
-
-/// Parameters for the unpause_torrent tool.
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct UnpauseTorrentParams {
-    /// Torrent ID (index in the list)
-    pub id: usize,
-}
-
-/// Torrent status summary for MCP responses.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct TorrentSummary {
-    pub id: usize,
-    pub name: String,
-    pub progress_percent: f64,
-    pub download_speed_bps: u64,
-    pub upload_speed_bps: u64,
-    pub peers_connected: usize,
-    pub peers_total: usize,
-    pub status: String,
-    pub total_bytes: u64,
-    pub progress_bytes: u64,
-}
-
-/// Network status summary for MCP responses.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct NetworkStatus {
-    pub dht_nodes: usize,
-    pub listening: bool,
-    pub proxy_active: bool,
-}
-
-/// The MCP server for TorrentTUI.
 #[derive(Clone)]
-pub struct TorrentTuiServer {
-    tool_router: ToolRouter<Self>,
-    /// Channel sender to communicate with the engine.
-    engine_cmd_tx: mpsc::Sender<McpEngineCommand>,
-}
-
-/// Commands sent from MCP to the engine.
-#[derive(Debug, Clone)]
-pub enum McpEngineCommand {
-    /// Get all torrents.
-    GetTorrents {
-        respond_to: mpsc::Sender<Vec<TorrentInfo>>,
-    },
-    /// Add a torrent.
-    AddTorrent {
-        source: String,
-        respond_to: mpsc::Sender<Result<usize, String>>,
-    },
-    /// Pause a torrent.
-    PauseTorrent {
-        id: usize,
-        respond_to: mpsc::Sender<Result<(), String>>,
-    },
-    /// Unpause a torrent.
-    UnpauseTorrent {
-        id: usize,
-        respond_to: mpsc::Sender<Result<(), String>>,
-    },
-    /// Delete a torrent.
-    DeleteTorrent {
-        id: usize,
-        delete_files: bool,
-        respond_to: mpsc::Sender<Result<(), String>>,
-    },
-    /// Get network status.
-    GetNetworkStatus {
-        respond_to: mpsc::Sender<NetworkStatus>,
-    },
+struct TorrentTuiServer {
+    session: Arc<SessionClient>,
 }
 
 impl TorrentTuiServer {
-    /// Create a new MCP server.
-    pub fn new(engine_cmd_tx: mpsc::Sender<McpEngineCommand>) -> Self {
-        Self {
-            tool_router: Self::tool_router(),
-            engine_cmd_tx,
-        }
+    async fn call(&self, call: Call) -> Reply {
+        let session = self.session.clone();
+        tokio::task::spawn_blocking(move || session.call(call))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
     }
 }
 
 #[tool_router]
 impl TorrentTuiServer {
-    /// List all torrents with their current status.
-    #[tool(description = "List all torrents with their current status, progress, speeds, and peer counts")]
-    async fn list_torrents(&self) -> Result<String, ErrorData> {
-        let (tx, mut rx) = mpsc::channel(1);
-        
-        self.engine_cmd_tx
-            .send(McpEngineCommand::GetTorrents { respond_to: tx })
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        
-        let torrents = rx.recv().await.unwrap_or_default();
-        
-        let summaries: Vec<TorrentSummary> = torrents
-            .iter()
-            .map(|t| TorrentSummary {
-                id: t.id,
-                name: t.name.clone(),
-                progress_percent: t.progress_percent(),
-                download_speed_bps: t.download_speed,
-                upload_speed_bps: t.upload_speed,
-                peers_connected: t.peers_connected as usize,
-                peers_total: t.peers_total as usize,
-                status: format!("{:?}", t.status),
-                total_bytes: t.size_bytes,
-                progress_bytes: t.downloaded_bytes,
-            })
-            .collect();
-        
-        let json = serde_json::to_string_pretty(&summaries)
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        
-        Ok(json)
+    #[tool(
+        description = "List all torrents with their id, status, progress, speeds, peers and path",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_torrents(&self) -> Reply {
+        self.call(Call::List).await
     }
 
-    /// Add a torrent by magnet link or .torrent file path.
-    #[tool(description = "Add a new torrent by magnet link or path to .torrent file")]
-    async fn add_torrent(
-        &self,
-        rmcp::handler::server::wrapper::Parameters(AddTorrentParams { source }): rmcp::handler::server::wrapper::Parameters<AddTorrentParams>,
-    ) -> Result<String, ErrorData> {
-        let (tx, mut rx) = mpsc::channel(1);
-        
-        self.engine_cmd_tx
-            .send(McpEngineCommand::AddTorrent {
-                source,
-                respond_to: tx,
-            })
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        
-        match rx.recv().await {
-            Some(Ok(id)) => {
-                let msg = format!("Torrent added successfully with ID: {}", id);
-                Ok(msg)
-            }
-            Some(Err(e)) => Err(ErrorData::internal_error(e, None)),
-            None => Err(ErrorData::internal_error("No response from engine", None)),
-        }
+    #[tool(
+        description = "Get the network status: listen port, DHT, proxy, and magnets still being resolved",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_network_status(&self) -> Reply {
+        self.call(Call::Network).await
     }
 
-    /// Pause a torrent.
-    #[tool(description = "Pause a torrent by ID")]
+    #[tool(description = "Add a torrent by magnet link or path to a .torrent file")]
+    async fn add_torrent(&self, Parameters(AddParams { source }): Parameters<AddParams>) -> Reply {
+        self.call(Call::Add { source }).await
+    }
+
+    #[tool(description = "Pause a torrent by id")]
     async fn pause_torrent(
         &self,
-        rmcp::handler::server::wrapper::Parameters(PauseTorrentParams { id }): rmcp::handler::server::wrapper::Parameters<PauseTorrentParams>,
-    ) -> Result<String, ErrorData> {
-        let (tx, mut rx) = mpsc::channel(1);
-        
-        self.engine_cmd_tx
-            .send(McpEngineCommand::PauseTorrent {
-                id,
-                respond_to: tx,
-            })
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        
-        match rx.recv().await {
-            Some(Ok(())) => {
-                let msg = format!("Torrent {} paused", id);
-                Ok(msg)
-            }
-            Some(Err(e)) => Err(ErrorData::internal_error(e, None)),
-            None => Err(ErrorData::internal_error("No response from engine", None)),
-        }
+        Parameters(TorrentParams { id }): Parameters<TorrentParams>,
+    ) -> Reply {
+        self.call(Call::Pause { id }).await
     }
 
-    /// Resume a paused torrent.
-    #[tool(description = "Resume a paused torrent by ID")]
+    #[tool(description = "Resume a paused torrent by id")]
     async fn unpause_torrent(
         &self,
-        rmcp::handler::server::wrapper::Parameters(UnpauseTorrentParams { id }): rmcp::handler::server::wrapper::Parameters<UnpauseTorrentParams>,
-    ) -> Result<String, ErrorData> {
-        let (tx, mut rx) = mpsc::channel(1);
-        
-        self.engine_cmd_tx
-            .send(McpEngineCommand::UnpauseTorrent {
-                id,
-                respond_to: tx,
-            })
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        
-        match rx.recv().await {
-            Some(Ok(())) => {
-                let msg = format!("Torrent {} unpaused", id);
-                Ok(msg)
-            }
-            Some(Err(e)) => Err(ErrorData::internal_error(e, None)),
-            None => Err(ErrorData::internal_error("No response from engine", None)),
-        }
+        Parameters(TorrentParams { id }): Parameters<TorrentParams>,
+    ) -> Reply {
+        self.call(Call::Resume { id }).await
     }
 
-    /// Delete a torrent.
-    #[tool(description = "Delete a torrent by ID, optionally deleting the downloaded files")]
+    #[tool(description = "Remove a torrent by id, optionally deleting the downloaded files")]
     async fn delete_torrent(
         &self,
-        rmcp::handler::server::wrapper::Parameters(DeleteTorrentParams { id, delete_files }): rmcp::handler::server::wrapper::Parameters<DeleteTorrentParams>,
-    ) -> Result<String, ErrorData> {
-        let (tx, mut rx) = mpsc::channel(1);
-        
-        self.engine_cmd_tx
-            .send(McpEngineCommand::DeleteTorrent {
-                id,
-                delete_files,
-                respond_to: tx,
-            })
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        
-        match rx.recv().await {
-            Some(Ok(())) => {
-                let msg = format!("Torrent {} deleted", id);
-                Ok(msg)
-            }
-            Some(Err(e)) => Err(ErrorData::internal_error(e, None)),
-            None => Err(ErrorData::internal_error("No response from engine", None)),
-        }
-    }
-
-    /// Get network status including DHT and proxy info.
-    #[tool(description = "Get network status including DHT nodes, listening state, and proxy status")]
-    async fn get_network_status(&self) -> Result<String, ErrorData> {
-        let (tx, mut rx) = mpsc::channel(1);
-        
-        self.engine_cmd_tx
-            .send(McpEngineCommand::GetNetworkStatus { respond_to: tx })
-            .await
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        
-        let status = rx.recv().await.unwrap_or(NetworkStatus {
-            dht_nodes: 0,
-            listening: false,
-            proxy_active: false,
-        });
-        
-        let json = serde_json::to_string_pretty(&status)
-            .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-        
-        Ok(json)
+        Parameters(DeleteParams { id, delete_files }): Parameters<DeleteParams>,
+    ) -> Reply {
+        self.call(Call::Delete { id, delete_files }).await
     }
 }
 
 #[tool_handler]
 impl ServerHandler for TorrentTuiServer {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("TorrentTUI MCP server for managing BitTorrent downloads.")
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("torrenttui", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
     }
+}
+
+/// Serve MCP on stdio until the client hangs up.
+///
+/// No signal handling, on purpose: there is no state here to lose, and a
+/// session this process started notices it is gone by itself.
+pub async fn run(session_dir: PathBuf, forwarded: Vec<String>) -> Result<()> {
+    let server = TorrentTuiServer {
+        session: Arc::new(SessionClient::new(session_dir, forwarded)),
+    };
+    let service = server
+        .serve(stdio())
+        .await
+        .context("starting the MCP server")?;
+    service.waiting().await.context("running the MCP server")?;
+    // Not a return: that waits for calls still in flight, whose answers nobody
+    // is left to read, and keeps a session of ours running meanwhile.
+    std::process::exit(0);
 }

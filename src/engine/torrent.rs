@@ -20,6 +20,7 @@ use crate::engine::compression;
 use crate::engine::health_capture::HealthCapture;
 use crate::engine::leftovers::{self, FileFacts, Leftovers};
 use crate::engine::watch;
+use crate::mcp;
 use crate::types::{
     ConnectHealth, DhtHealth, FileInfo, NetworkHealth, PeerBreakdown, PeerInfo, PreparedTorrent,
     PreviewFile, PreviewOutcome, PreviewResult, TorrentHealth, TorrentInfo, TorrentPreview,
@@ -45,7 +46,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 /// A reference to a torrent inside the session. Cloning is a refcount bump, so
 /// snapshotting handles for a tick is cheap — but holding one does not keep the
@@ -213,6 +214,12 @@ pub enum EngineCommand {
     DeleteMany {
         ids: Vec<usize>,
         delete_files: bool,
+    },
+    /// A call from an MCP client, answered with what actually happened — the
+    /// other commands report to the status bar, which no client can see.
+    Mcp {
+        call: mcp::Call,
+        reply: oneshot::Sender<mcp::Reply>,
     },
     PauseAll,
     ResumeAll,
@@ -1728,6 +1735,7 @@ async fn start_add(
     folder: Option<PathBuf>,
     msg_tx: &mpsc::Sender<String>,
     finished_tx: &mpsc::Sender<usize>,
+    reply: Option<oneshot::Sender<mcp::Reply>>,
 ) {
     let (source, stripped_udp) = prepare_source(engine, source, msg_tx).await;
     let engine = engine.clone();
@@ -1752,16 +1760,20 @@ async fn start_add(
             Err(_) => engine.pending_add(ticket),
         };
         engine.end_pending_add(ticket);
-        match outcome {
+        let report = match outcome {
             Ok(outcome) => {
-                report_add_outcome(&engine, &msg_tx, &finished_tx, outcome, stripped_udp).await;
+                report_add_outcome(&engine, &msg_tx, &finished_tx, outcome, stripped_udp).await
             }
             Err(_) => {
                 engine.note_failed_add();
                 let msg = gave_up_message(gave_up, dht_enabled);
                 tracing::warn!("{msg}");
-                let _ = msg_tx.send(msg).await;
+                let _ = msg_tx.send(msg.clone()).await;
+                Err(msg)
             }
+        };
+        if let Some(reply) = reply {
+            let _ = reply.send(report);
         }
     });
 }
@@ -1795,7 +1807,7 @@ async fn report_add_outcome(
     finished_tx: &mpsc::Sender<usize>,
     outcome: Result<(usize, ManagedTorrentHandle, bool)>,
     stripped_udp: usize,
-) {
+) -> mcp::Reply {
     match outcome {
         Ok((id, handle, already_managed)) => {
             // Recorded by hash once the add resolves — the only moment both
@@ -1816,18 +1828,21 @@ async fn report_add_outcome(
                     // loop.
                     let _ = finished_tx.send(id).await;
                 }
+                Ok(format!("\"{name}\" was already here (id {id})"))
             } else {
                 tracing::info!("Added torrent {}", id);
                 // The only "added" the UI ever says: the torrent exists now,
                 // with a row.
                 let _ = msg_tx.send(format!("\u{2713} Added \"{}\"", name)).await;
+                Ok(format!("Added \"{name}\" (id {id})"))
             }
         }
         Err(e) => {
             engine.note_failed_add();
             let msg = add_error_message(engine, &e, stripped_udp);
-            let _ = msg_tx.send(msg).await;
+            let _ = msg_tx.send(msg.clone()).await;
             tracing::error!("Failed to add torrent: {}", e);
+            Err(msg)
         }
     }
 }
@@ -1997,6 +2012,77 @@ async fn report_op_error(
     let _ = msg_tx
         .send(format!("\u{26a0} {} failed: {}", op, msg))
         .await;
+}
+
+/// Pause or resume for a caller that wants the outcome. Already being in the
+/// state asked for is success — see [`is_benign_state_error`].
+async fn set_paused(engine: &TorrentEngine, id: usize, paused: bool) -> mcp::Reply {
+    let handle = engine.get_handle(id).ok_or_else(|| mcp::no_torrent(id))?;
+    let (outcome, op, done) = if paused {
+        (engine.pause(&handle).await, "Pause", "Paused")
+    } else {
+        (engine.unpause(&handle).await, "Resume", "Resumed")
+    };
+    match outcome {
+        Err(e) if !is_benign_state_error(&e.to_string()) => {
+            tracing::error!("{op} failed for torrent {id}: {e}");
+            Err(format!("{op} failed: {e}"))
+        }
+        _ => Ok(format!("{done} \"{}\" (id {id})", display_name(&handle))),
+    }
+}
+
+/// Delete one torrent and clean up after it. The status bar hears about a
+/// failure; the result is for a caller that is not looking at it.
+async fn delete_torrent(
+    engine: &TorrentEngine,
+    id: usize,
+    delete_files: bool,
+    cleanup_tasks: &mut tokio::task::JoinSet<()>,
+    watch_cleanup: &Option<WatchCleanup>,
+    msg_tx: &mpsc::Sender<String>,
+) -> mcp::Reply {
+    // Read the hash before deleting — deletion is what removes the handle.
+    // `None` means the torrent is already gone (a double-tapped `d`, a stale
+    // mark); the status bar stays quiet rather than surfacing librqbit's "no
+    // such torrent in db".
+    let (Some(hash), Some(handle)) = (engine.info_hash(id), engine.get_handle(id)) else {
+        return Err(mcp::no_torrent(id));
+    };
+    let name = display_name(&handle);
+    drop(handle);
+    // "Keep files" keeps what was downloaded, not what is left of the files
+    // the user deselected (#109).
+    let leftovers = if delete_files {
+        None
+    } else {
+        engine.leftovers(hash)
+    };
+    let outcome = engine
+        .delete(TorrentIdOrHash::Hash(hash), delete_files)
+        .await;
+    if let Err(ref e) = outcome {
+        tracing::error!("Failed to delete torrent {}: {}", id, e);
+        let _ = msg_tx.send(format!("\u{26a0} Delete failed: {}", e)).await;
+    }
+    // Gated on the torrent being gone rather than on Ok: librqbit reports
+    // "torrent deleted, but could not delete files" *after* dropping it from
+    // both the db and persistence, and skipping cleanup there would leave the
+    // source file to resurrect it on the next launch.
+    if !engine.is_present(hash) {
+        spawn_watch_cleanup(
+            cleanup_tasks,
+            watch_cleanup,
+            HashSet::from([hash.as_string()]),
+            msg_tx,
+        );
+        spawn_leftover_cleanup(cleanup_tasks, leftovers.into_iter().collect(), msg_tx);
+    }
+    match outcome {
+        Ok(()) if delete_files => Ok(format!("Deleted \"{name}\" and its files")),
+        Ok(()) => Ok(format!("Deleted \"{name}\"; its files were kept")),
+        Err(e) => Err(format!("Delete failed: {e}")),
+    }
 }
 
 /// Spawn a background task that deletes the watch-folder files which fed the
@@ -2515,10 +2601,10 @@ pub async fn run_engine(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(EngineCommand::AddTorrent(source)) => {
-                        start_add(&engine, source, None, &msg_tx, &finished_tx).await;
+                        start_add(&engine, source, None, &msg_tx, &finished_tx, None).await;
                     }
                     Some(EngineCommand::AddTorrentInto { source, folder }) => {
-                        start_add(&engine, source, Some(folder), &msg_tx, &finished_tx).await;
+                        start_add(&engine, source, Some(folder), &msg_tx, &finished_tx, None).await;
                     }
                     Some(EngineCommand::PreviewTorrent { ticket, source }) => {
                         let (source, stripped_udp) = prepare_source(&engine, source, &msg_tx).await;
@@ -2594,7 +2680,7 @@ pub async fn run_engine(
                             let outcome = engine
                                 .add_prepared(prepared, only_files, &output_folder)
                                 .await;
-                            report_add_outcome(&engine, &msg_tx, &finished_tx, outcome, stripped_udp).await;
+                            let _ = report_add_outcome(&engine, &msg_tx, &finished_tx, outcome, stripped_udp).await;
                         });
                     }
                     Some(EngineCommand::Pause(id)) => {
@@ -2612,50 +2698,53 @@ pub async fn run_engine(
                         }
                     }
                     Some(EngineCommand::Delete { id, delete_files }) => {
-                        // Read the hash before deleting — deletion is what
-                        // removes the handle. `None` means the torrent is
-                        // already gone (a double-tapped `d`, a stale mark);
-                        // stay quiet rather than surfacing librqbit's
-                        // "no such torrent in db".
-                        if let Some(hash) = engine.info_hash(id) {
-                            // "Keep files" keeps what was downloaded, not what
-                            // is left of the files the user deselected (#109).
-                            let leftovers = if delete_files {
-                                None
-                            } else {
-                                engine.leftovers(hash)
-                            };
-                            if let Err(e) = engine
-                                .delete(TorrentIdOrHash::Hash(hash), delete_files)
-                                .await
-                            {
-                                tracing::error!("Failed to delete torrent {}: {}", id, e);
-                                let _ = msg_tx
-                                    .send(format!("\u{26a0} Delete failed: {}", e))
-                                    .await;
-                            }
-                            // Gated on the torrent being gone rather than on
-                            // Ok: librqbit reports "torrent deleted, but could
-                            // not delete files" *after* dropping it from both
-                            // the db and persistence, and skipping cleanup
-                            // there would leave the source file to resurrect
-                            // it on the next launch.
-                            if !engine.is_present(hash) {
-                                spawn_watch_cleanup(
-                                    &mut cleanup_tasks,
-                                    &watch_cleanup,
-                                    HashSet::from([hash.as_string()]),
-                                    &msg_tx,
-                                );
-                                spawn_leftover_cleanup(
-                                    &mut cleanup_tasks,
-                                    leftovers.into_iter().collect(),
-                                    &msg_tx,
-                                );
-                            }
-                        }
+                        let _ = delete_torrent(
+                            &engine,
+                            id,
+                            delete_files,
+                            &mut cleanup_tasks,
+                            &watch_cleanup,
+                            &msg_tx,
+                        )
+                        .await;
                         finished_set.remove(&id);
                     }
+                    // The same operations the keys drive, on the same loop and
+                    // the same session; only the answer goes somewhere else.
+                    Some(EngineCommand::Mcp { call, reply }) => match call {
+                        // Answers when the add ends, which for a magnet is not now.
+                        mcp::Call::Add { source } => {
+                            start_add(&engine, source, None, &msg_tx, &finished_tx, Some(reply)).await;
+                        }
+                        mcp::Call::List => {
+                            let _ = reply.send(mcp::describe_torrents(&engine.get_all_torrents(None)));
+                        }
+                        mcp::Call::Network => {
+                            let _ = reply.send(mcp::describe_network(
+                                &engine.network_health(),
+                                engine.proxy_active(),
+                            ));
+                        }
+                        mcp::Call::Pause { id } => {
+                            let _ = reply.send(set_paused(&engine, id, true).await);
+                        }
+                        mcp::Call::Resume { id } => {
+                            let _ = reply.send(set_paused(&engine, id, false).await);
+                        }
+                        mcp::Call::Delete { id, delete_files } => {
+                            let deleted = delete_torrent(
+                                &engine,
+                                id,
+                                delete_files,
+                                &mut cleanup_tasks,
+                                &watch_cleanup,
+                                &msg_tx,
+                            )
+                            .await;
+                            finished_set.remove(&id);
+                            let _ = reply.send(deleted);
+                        }
+                    },
                     Some(EngineCommand::PauseMany(ids)) => {
                         // One snapshot, then O(1) lookups. `get_handle` is a
                         // linear scan under the session lock, so calling it per

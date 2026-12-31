@@ -96,6 +96,8 @@ torrenttui [OPTIONS] [TORRENT_SOURCE]
 | `-s`, `--search <QUERY>` | Start with a search for `QUERY` (what `s` does) |
 | `-q`, `--quit-when-done` | Quit once nothing is left to download — see [Quitting when done](#quitting-when-done) |
 | `--headless` | Run the engine with no terminal (a server, or a detached session) |
+| `--mcp` | Connect an AI assistant to the running session — see [MCP](#mcp) |
+| `-t`, `--tui` | Keep MCP clients out of this session |
 | `--status` | Report whether a session is running, and exit |
 | `--stop` | Stop a running background session and exit |
 | `-h`, `--help` | Print help |
@@ -684,6 +686,28 @@ docker run -d --name torrenttui \
 **If a crash takes the session down**, nothing needs cleaning up: ownership is an
 OS file lock, which the kernel releases when the process dies.
 
+### MCP
+
+An AI assistant that speaks [MCP](https://modelcontextprotocol.io) can list, add,
+pause, resume and delete your torrents. Every session accepts it — a window or a
+background one — so there is nothing to turn on in TorrentTUI. Tell the assistant
+to run `torrenttui --mcp`; for Claude Code:
+
+```bash
+claude mcp add --scope user torrenttui -- torrenttui --mcp
+```
+
+`--mcp` is a connector, not a session. It passes each request to the session that
+is running, so what the assistant adds appears in your window. It never touches
+the terminal or the session files itself.
+
+If nothing is running, the first request starts a background session, which ends
+when the assistant disconnects. Open `torrenttui` at any time to take it over; the
+assistant stays connected and carries on with your window.
+
+Start with `torrenttui --tui` to keep assistants out of a session. For a
+[profile](#profiles), use `torrenttui --mcp --profile <name>`.
+
 ### Known limits
 
 - Detaching confirms that the background process **started**, not that its
@@ -704,7 +728,8 @@ A few defaults worth knowing:
 
 - **Logging is filtered.** Only TorrentTUI's own warnings are written to disk; librqbit's INFO-level output (peer IPs, tracker URLs, info hashes) is silenced. Bumping `RUST_LOG` re-enables it — redact before sharing logs.
 - **UPnP is off by default.** Enabling it (`network.enable_upnp = true`) opens an external port via your router and exposes you to peers outside your LAN.
-- **No background process without an explicit action.** `q` and `Ctrl+C` stop the engine. Only `Ctrl+D` leaves anything running, it always asks for confirmation first (regardless of `confirm_on_quit`), and it tells you the pid and how to stop it. `torrenttui --status` answers "is anything running?" at any time without starting anything. See [Background sessions](#background-sessions).
+- **No background process without an explicit action.** `q` and `Ctrl+C` stop the engine. Only `Ctrl+D` leaves anything running, it always asks for confirmation first (regardless of `confirm_on_quit`), and it tells you the pid and how to stop it. `torrenttui --status` answers "is anything running?" at any time without starting anything. See [Background sessions](#background-sessions). A session started for an [MCP](#mcp) client ends with that client.
+- **MCP opens no port.** Requests are files in a directory only your user can read, next to the session. Whatever program you give `torrenttui --mcp` to can delete torrents and their files, so give it only to ones you trust with that.
 - **No telemetry.** TorrentTUI makes no outbound connections except to BitTorrent peers, trackers, (if DHT is enabled) the DHT network, and — only when you submit a search — the search providers below.
 - **Search queries go to the indexers you enable.** Pressing `Enter` on a search sends the query text (nothing else — no identifiers, accounts, or keys) over HTTPS to `apibay.org` and/or `torrents-csv.com`. No request is made until you submit a search, and either provider can be disabled in `[search]`; disabling both turns the feature off entirely. Queries are not written to the log at the default filter. When `privacy.proxy_url` is set, these queries also go through the proxy.
 - **Notifications.** Control characters are stripped from torrent names at the engine boundary, and names are additionally Pango-escaped before reaching the Linux notification daemon. macOS plays a sound instead of sending a notification, so no name leaves the process there. Disable entirely with `ui.enable_notifications = false`.

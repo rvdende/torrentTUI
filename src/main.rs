@@ -31,7 +31,7 @@ mod engine;
 mod file_tree;
 mod health;
 mod instance;
-pub mod mcp;
+mod mcp;
 mod opener;
 mod player;
 mod recent_dirs;
@@ -101,7 +101,7 @@ pub(crate) fn clamped_speed_limit(kbps: u64) -> u64 {
 /// running with `RUST_LOG` turned up.
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
-#[derive(Debug, Clone, Parser)]
+#[derive(Debug, Parser)]
 #[command(name = "torrenttui", version, about = "Terminal BitTorrent client")]
 struct Cli {
     /// Magnet link or .torrent file path to add on startup
@@ -161,12 +161,18 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["headless", "stop"])]
     status: bool,
 
-    /// Run as an MCP (Model Context Protocol) server over stdio (default)
-    #[arg(long, conflicts_with_all = ["headless", "stop", "status", "torrent_source", "search", "pick"])]
+    /// Connect an MCP (Model Context Protocol) client over stdio to the
+    /// running session, starting one for as long as the client stays if none is
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "torrent_source", "pick", "search", "quit_when_done", "headless", "stop", "status", "tui"
+        ]
+    )]
     mcp: bool,
 
-    /// Disable MCP server and run as TUI
-    #[arg(long, short = 't')]
+    /// Do not let MCP clients reach this session
+    #[arg(long, short = 't', conflicts_with_all = ["stop", "status"])]
     tui: bool,
 }
 
@@ -181,17 +187,13 @@ impl Cli {
             overrides: !self.set.is_empty(),
             quit_when_done: self.quit_when_done,
             pick: self.pick,
+            mcp: self.mcp,
         }
     }
 
-    /// Whether to run as MCP server (default unless --tui is specified).
-    fn is_mcp(&self) -> bool {
-        self.mcp || !self.tui
-    }
-
-    /// The arguments a detached background copy needs to run this same
-    /// session: the profile, the download folder, every `--set`, and
-    /// `--quit-when-done`. Not the source, which this session already added.
+    /// The arguments a background copy needs to run this same session: the
+    /// profile, the download folder, every `--set`, `--quit-when-done` and
+    /// `--tui`. Not the source, which this session already added.
     fn forwarded(&self) -> Vec<String> {
         let mut args = Vec::new();
         if let Some(ref profile) = self.profile {
@@ -205,6 +207,9 @@ impl Cli {
         }
         if self.quit_when_done {
             args.push("--quit-when-done".to_string());
+        }
+        if self.tui {
+            args.push("--tui".to_string());
         }
         args
     }
@@ -353,6 +358,9 @@ async fn main() -> Result<()> {
         instance::Startup::TakeOver => {
             takeover_of = take_over_background_session(&session_dir)?;
         }
+        // Before the log, the config and the lock: all three belong to the
+        // session, and this process only ever talks to one.
+        instance::Startup::RunMcp => return mcp::server::run(session_dir, cli.forwarded()).await,
         instance::Startup::RunTui | instance::Startup::RunHeadless => {}
     }
 
@@ -469,6 +477,7 @@ async fn main() -> Result<()> {
         &config.general.download_dir,
     );
     record.privacy = config.privacy.summary();
+    record.mcp = !cli.tui;
     if let Err(e) = instance::write_record(&session_dir, &record) {
         tracing::warn!("daemon record not written: {e:#}");
     }
@@ -486,46 +495,6 @@ async fn main() -> Result<()> {
         return match result {
             Ok(Some(done)) => finish_when_done(&done),
             Ok(None) => Ok(()),
-            Err(e) => {
-                eprintln!("Error: {:#}", e);
-                Err(e)
-            }
-        };
-    }
-
-    // Run MCP server in background if enabled (default) and not in special modes
-    // MCP server shares stdin/stdout with TUI, so only run if we have a TTY
-    // and no other flags that would conflict
-    let mcp_handle = if cli.is_mcp() && !cli.headless && !cli.stop && !cli.status &&
-                          cli.torrent_source.is_none() && cli.search.is_none() && !cli.pick &&
-                          !cli.mcp {  // Don't run MCP in background if --mcp flag is explicit
-        let mcp_config = config.clone();
-        let mcp_health = health.clone();
-        let mcp_session_dir = session_dir.clone();
-        let mcp_record = record.clone();
-        let mcp_cli = cli.clone();
-        
-        Some(tokio::spawn(async move {
-            if let Err(e) = run_mcp(mcp_config, mcp_health, &mcp_cli, &mcp_session_dir, mcp_record).await {
-                eprintln!("MCP server error: {e}");
-            }
-        }))
-    } else {
-        None
-    };
-
-    // If --mcp flag is explicit, run MCP server only (no TUI)
-    if cli.mcp && !cli.headless && !cli.stop && !cli.status {
-        if let Some(ref note) = profile_note {
-            eprintln!("{note}");
-        }
-        if let Some(ref warning) = config_warning {
-            eprintln!("{warning}");
-        }
-        let result = run_mcp(config, health, &cli, &session_dir, record).await;
-        guard.leak();
-        return match result {
-            Ok(()) => Ok(()),
             Err(e) => {
                 eprintln!("Error: {:#}", e);
                 Err(e)
@@ -559,11 +528,6 @@ async fn main() -> Result<()> {
     .await;
 
     restore_terminal(&mut terminal)?;
-
-    // Abort MCP server if it was running
-    if let Some(handle) = mcp_handle {
-        handle.abort();
-    }
 
     // Hand the session over *before* releasing the lock. The child blocks on
     // it from its first millisecond, so there is never an unlocked window for a
@@ -743,6 +707,15 @@ async fn run_headless(
         cmd_tx.clone(),
         Some(stop.clone()),
     );
+    if std::env::var_os(instance::TIED_ENV).is_some() {
+        // A plain thread: this read blocks until the other end goes away, and
+        // tokio's stdin would hold the runtime open for it at exit.
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            let _ = io::copy(&mut io::stdin(), &mut io::sink());
+            stop.notify_one();
+        });
+    }
 
     if let Some(ref source) = cli.torrent_source {
         let source = config::expand_tilde(source.trim());
@@ -831,126 +804,6 @@ async fn run_headless(
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), engine_handle).await;
     keeper.abort();
     record_failure_if_any(session_dir, engine_result).map(|()| outcome)
-}
-
-/// Run as an MCP server over stdio.
-async fn run_mcp(
-    config: config::Config,
-    health: Arc<HealthCapture>,
-    _cli: &Cli,
-    session_dir: &Path,
-    record: instance::DaemonRecord,
-) -> Result<()> {
-    use rmcp::{transport::stdio, ServiceExt};
-    use mcp::server::{TorrentTuiServer, McpEngineCommand};
-
-    let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>(32);
-    let (state_tx, mut state_rx) = mpsc::channel::<Vec<types::TorrentInfo>>(4);
-    let (msg_tx, mut msg_rx) = mpsc::channel::<String>(16);
-    let (info_tx, mut info_rx) = mpsc::channel::<EngineInfo>(4);
-
-    // MCP command channel
-    let (mcp_cmd_tx, mut mcp_cmd_rx) = mpsc::channel::<McpEngineCommand>(32);
-
-    let engine_config = config.clone();
-    let cmd_tx_for_engine = cmd_tx.clone();
-    let mut engine_handle = tokio::spawn(async move {
-        engine::torrent::run_engine(engine_config, health, cmd_rx, state_tx, msg_tx, info_tx).await
-    });
-
-    // Track latest torrent state for MCP queries
-    let mut latest_torrents: Vec<types::TorrentInfo> = Vec::new();
-
-    let stop = std::sync::Arc::new(tokio::sync::Notify::new());
-    let keeper = spawn_session_keeper(
-        session_dir.to_path_buf(),
-        record,
-        cmd_tx.clone(),
-        Some(stop.clone()),
-    );
-
-    // Spawn the MCP command handler that bridges MCP commands to engine commands
-    let cmd_tx_for_mcp = cmd_tx.clone();
-    let mut state_rx_for_mcp = state_rx;
-    let mcp_handler = tokio::spawn(async move {
-        let mut latest_torrents: Vec<types::TorrentInfo> = Vec::new();
-        
-        loop {
-            tokio::select! {
-                // Handle MCP commands
-                Some(cmd) = mcp_cmd_rx.recv() => {
-                    match cmd {
-                        McpEngineCommand::GetTorrents { respond_to } => {
-                            let _ = respond_to.send(latest_torrents.clone()).await;
-                        }
-                        McpEngineCommand::AddTorrent { source, respond_to } => {
-                            let result = cmd_tx_for_mcp.send(EngineCommand::AddTorrent(source)).await;
-                            let _ = respond_to.send(result.map(|_| 0usize).map_err(|e| e.to_string())).await;
-                        }
-                        McpEngineCommand::PauseTorrent { id, respond_to } => {
-                            let result = cmd_tx_for_mcp.send(EngineCommand::Pause(id)).await;
-                            let _ = respond_to.send(result.map_err(|e| e.to_string())).await;
-                        }
-                        McpEngineCommand::UnpauseTorrent { id, respond_to } => {
-                            let result = cmd_tx_for_mcp.send(EngineCommand::Resume(id)).await;
-                            let _ = respond_to.send(result.map_err(|e| e.to_string())).await;
-                        }
-                        McpEngineCommand::DeleteTorrent { id, delete_files, respond_to } => {
-                            let result = cmd_tx_for_mcp.send(EngineCommand::Delete { id, delete_files }).await;
-                            let _ = respond_to.send(result.map_err(|e| e.to_string())).await;
-                        }
-                        McpEngineCommand::GetNetworkStatus { respond_to } => {
-                            let _ = respond_to.send(mcp::server::NetworkStatus {
-                                dht_nodes: 0,
-                                listening: true,
-                                proxy_active: false,
-                            }).await;
-                        }
-                    }
-                }
-                // Update latest torrent state from engine
-                Some(torrents) = state_rx_for_mcp.recv() => {
-                    latest_torrents = torrents;
-                }
-            }
-        }
-    });
-
-    // Create and serve the MCP server
-    let server = TorrentTuiServer::new(mcp_cmd_tx);
-    let service = match server.serve(stdio()).await {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Failed to start MCP server: {e}");
-            let _ = cmd_tx.send(EngineCommand::Shutdown).await;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), engine_handle).await;
-            keeper.abort();
-            return Err(anyhow::anyhow!("MCP server error: {e}"));
-        }
-    };
-
-    eprintln!("TorrentTUI MCP server running (pid {})", std::process::id());
-
-    // Wait for the server to finish
-    let mut signals = ShutdownSignals::install();
-    tokio::select! {
-        _ = service.waiting() => {
-            tracing::info!("MCP server shutting down");
-        }
-        _ = signals.recv() => {
-            tracing::warn!("MCP server shutting down on signal");
-        }
-        _ = stop.notified() => {
-            tracing::warn!("MCP server shutting down on request");
-        }
-    }
-
-    let _ = cmd_tx.send(EngineCommand::Shutdown).await;
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), engine_handle).await;
-    mcp_handler.abort();
-    keeper.abort();
-
-    Ok(())
 }
 
 /// Record a headless startup failure where a user with no terminal can still
@@ -1211,6 +1064,16 @@ fn spawn_session_keeper(
                                     notify.notify_one();
                                 }
                                 EngineCommand::Shutdown
+                            }
+                            instance::Request::Mcp { id, call } => {
+                                // In a task of its own: an add can take a
+                                // while to answer, and this loop is also the
+                                // heartbeat.
+                                if record.mcp {
+                                    let (dir, tx) = (session_dir.clone(), cmd_tx.clone());
+                                    tokio::spawn(mcp::answer(dir, id, call, tx));
+                                }
+                                continue;
                             }
                             // A window is never closed by a background request.
                             instance::Request::Stop => continue,
@@ -3275,6 +3138,17 @@ mod tests {
         // But they do take a profile: that is which session they ask about.
         assert!(cli(&["--status", "--profile", "vpn"]).is_ok());
         assert!(cli(&["--stop", "-p", "vpn"]).is_ok());
+        // --mcp only connects to a session: it shows nothing and adds nothing.
+        for args in [
+            &["--mcp", CLI_MAGNET][..],
+            &["--mcp", "--tui"],
+            &["--mcp", "--headless"],
+            &["--mcp", "--search", "x"],
+            &["--mcp", "-q"],
+        ] {
+            assert!(cli(args).is_err(), "{args:?}");
+        }
+        assert!(cli(&["--mcp", "-p", "vpn", "-d", "/dl"]).is_ok());
         // And a headless run can quit when done — the scripted use.
         assert!(cli(&["--headless", "-q", "-p", "batch", CLI_MAGNET]).is_ok());
     }
