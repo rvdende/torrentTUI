@@ -1,6 +1,6 @@
 [package]
 name = "torrenttui"
-version = "0.20.5-rvdende"
+version = "0.20.6-rvdende"
 edition = "2021"
 # Stated in the README and CONTRIBUTING; declared here so cargo enforces it
 # with a clear message instead of failing deep inside a dependency.
