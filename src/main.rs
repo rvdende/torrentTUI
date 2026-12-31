@@ -101,7 +101,7 @@ pub(crate) fn clamped_speed_limit(kbps: u64) -> u64 {
 /// running with `RUST_LOG` turned up.
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(name = "torrenttui", version, about = "Terminal BitTorrent client")]
 struct Cli {
     /// Magnet link or .torrent file path to add on startup
@@ -161,9 +161,13 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["headless", "stop"])]
     status: bool,
 
-    /// Run as an MCP (Model Context Protocol) server over stdio
+    /// Run as an MCP (Model Context Protocol) server over stdio (default)
     #[arg(long, conflicts_with_all = ["headless", "stop", "status", "torrent_source", "search", "pick"])]
     mcp: bool,
+
+    /// Disable MCP server and run as TUI
+    #[arg(long, short = 't')]
+    tui: bool,
 }
 
 impl Cli {
@@ -180,9 +184,9 @@ impl Cli {
         }
     }
 
-    /// Whether this is an MCP server run.
+    /// Whether to run as MCP server (default unless --tui is specified).
     fn is_mcp(&self) -> bool {
-        self.mcp
+        self.mcp || !self.tui
     }
 
     /// The arguments a detached background copy needs to run this same
@@ -489,23 +493,26 @@ async fn main() -> Result<()> {
         };
     }
 
-    if cli.mcp {
-        if let Some(ref note) = profile_note {
-            eprintln!("{note}");
-        }
-        if let Some(ref warning) = config_warning {
-            eprintln!("{warning}");
-        }
-        let result = run_mcp(config, health, &cli, &session_dir, record).await;
-        guard.leak();
-        return match result {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                eprintln!("Error: {:#}", e);
-                Err(e)
+    // Run MCP server in background if enabled (default) and not in special modes
+    // MCP server shares stdin/stdout with TUI, so only run if we have a TTY
+    // and no other flags that would conflict
+    let mcp_handle = if cli.is_mcp() && !cli.headless && !cli.stop && !cli.status &&
+                          cli.torrent_source.is_none() && cli.search.is_none() && !cli.pick &&
+                          std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let mcp_config = config.clone();
+        let mcp_health = health.clone();
+        let mcp_session_dir = session_dir.clone();
+        let mcp_record = record.clone();
+        let mcp_cli = cli.clone();
+        
+        Some(tokio::spawn(async move {
+            if let Err(e) = run_mcp(mcp_config, mcp_health, &mcp_cli, &mcp_session_dir, mcp_record).await {
+                eprintln!("MCP server error: {e}");
             }
-        };
-    }
+        }))
+    } else {
+        None
+    };
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -533,6 +540,11 @@ async fn main() -> Result<()> {
     .await;
 
     restore_terminal(&mut terminal)?;
+
+    // Abort MCP server if it was running
+    if let Some(handle) = mcp_handle {
+        handle.abort();
+    }
 
     // Hand the session over *before* releasing the lock. The child blocks on
     // it from its first millisecond, so there is never an unlocked window for a
